@@ -722,18 +722,14 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
                     return
                 }
             }
-            if (event.type === 'mousewheel') {
-                let wheelDeltaY = 0
+            if (event.type === 'wheel') {
+                const wheelDeltaY = (event as unknown as WheelEvent).deltaY
 
-                if ('wheelDeltaY' in event) {
-                    wheelDeltaY = (event as unknown as WheelEvent)['wheelDeltaY']
-                } else {
-                    wheelDeltaY = (event as unknown as WheelEvent).deltaY
-                }
-
-                if (event.altKey) {
+                // Option-scroll is explicit command-line-editor behavior;
+                // normal macOS trackpad scrolling must stay viewport-only.
+                if (event.altKey && Number.isFinite(wheelDeltaY) && wheelDeltaY !== 0) {
                     event.preventDefault()
-                    const delta = Math.round(wheelDeltaY / 50)
+                    const delta = Math.sign(wheelDeltaY) * Math.max(1, Math.round(Math.abs(wheelDeltaY) / 50))
                     this.sendInput((delta > 0 ? '\u001bOA' : '\u001bOB').repeat(Math.abs(delta)))
                 }
             }

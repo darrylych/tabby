@@ -236,6 +236,7 @@ export class XTermFrontend extends Frontend {
                     // reads as flicker during a window drag. Force the repaint
                     // now (after scrolling settles) to close that gap.
                     this.xtermCore._renderService?._renderRows(0, this.xterm.rows - 1)
+                    this.refreshCursor()
                 }
             } catch (e) {
                 // tends to throw when element wasn't shown yet
@@ -392,7 +393,9 @@ export class XTermFrontend extends Frontend {
 
         host.addEventListener('mousedown', event => this.mouseEvent.next(event))
         host.addEventListener('mouseup', event => this.mouseEvent.next(event))
-        host.addEventListener('mousewheel', event => this.mouseEvent.next(event as MouseEvent))
+        // Use the standard WheelEvent. The legacy `mousewheel` event is
+        // unreliable for high-resolution macOS trackpad gestures.
+        host.addEventListener('wheel', event => this.mouseEvent.next(event as unknown as MouseEvent))
         host.addEventListener('contextmenu', event => {
             event.preventDefault()
             event.stopPropagation()
@@ -445,7 +448,10 @@ export class XTermFrontend extends Frontend {
     }
 
     focus (): void {
-        setTimeout(() => this.xterm.focus())
+        setTimeout(() => {
+            this.xterm.focus()
+            this.refreshCursor()
+        })
     }
 
     async write (data: string): Promise<void> {
@@ -467,6 +473,7 @@ export class XTermFrontend extends Frontend {
                 this.xterm.scrollToLine(targetY)
             }
         }
+        this.refreshCursor()
     }
 
     clear (): void {
@@ -738,6 +745,16 @@ export class XTermFrontend extends Frontend {
         // forcing a full repaint
         this.resizeHandler()
         renderService?.handleResize(this.xterm.cols, this.xterm.rows)
+        this.refreshCursor()
+    }
+
+    /** Repaint the cursor after canvas renderer recovery, focus, or resize. */
+    private refreshCursor (): void {
+        if (!this.opened || !this.xterm.rows) {
+            return
+        }
+        this.xterm.refresh(0, this.xterm.rows - 1)
+        this.xtermCore._renderService?._renderRows(0, this.xterm.rows - 1)
     }
 
     private getSelectionAsHTML (): string {
