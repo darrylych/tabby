@@ -1,5 +1,5 @@
 import deepEqual from 'deep-equal'
-import { BehaviorSubject, filter, firstValueFrom, fromEvent, takeUntil } from 'rxjs'
+import { filter, fromEvent, takeUntil } from 'rxjs'
 import { Injector } from '@angular/core'
 import { ConfigService, getCSSFontFamily, getWindows10Build, HostAppService, HotkeysService, Platform, PlatformService, TerminalColorScheme, ThemesService } from 'tabby-core'
 import { Frontend, SearchOptions, SearchState } from './frontend'
@@ -11,7 +11,6 @@ import { WebglAddon } from '@xterm/addon-webgl'
 import { Unicode11Addon } from '@xterm/addon-unicode11'
 import { SerializeAddon } from '@xterm/addon-serialize'
 import { ImageAddon } from '@xterm/addon-image'
-import { CanvasAddon } from '@xterm/addon-canvas'
 import { BaseTerminalProfile } from '../api/interfaces'
 import { getXtermBackgroundColor } from '../helpers'
 import { generatePalette } from '../generatePalette'
@@ -27,38 +26,26 @@ const COLOR_NAMES = [
 const MAX_WEBGL_RECOVERY_ATTEMPTS = 3
 
 class FlowControl {
-    private blocked = false
-    private blocked$ = new BehaviorSubject<boolean>(false)
-    private pendingCallbacks = 0
-    private lowWatermark = 5
-    private highWatermark = 10
-    private bytesWritten = 0
-    private bytesThreshold = 1024 * 128
+    private writeTail: Promise<void> = Promise.resolve()
 
     constructor (private xterm: Terminal) { }
 
     async write (data: string) {
-        if (this.blocked) {
-            await firstValueFrom(this.blocked$.pipe(filter(x => !x)))
+        if (!data.length) {
+            return
         }
-        this.bytesWritten += data.length
-        if (this.bytesWritten > this.bytesThreshold) {
-            this.pendingCallbacks++
-            this.bytesWritten = 0
-            if (!this.blocked && this.pendingCallbacks > this.highWatermark) {
-                this.blocked = true
-                this.blocked$.next(true)
+        // xterm.write() parses asynchronously. Keep a single ordered chain and
+        // always wait for its callback; otherwise output can overtake parser
+        // work and the old watermark counter only measured submitted writes.
+        const write = this.writeTail.then(() => new Promise<void>((resolve, reject) => {
+            try {
+                this.xterm.write(data, resolve)
+            } catch (error) {
+                reject(error)
             }
-            this.xterm.write(data, () => {
-                this.pendingCallbacks--
-                if (this.blocked && this.pendingCallbacks < this.lowWatermark) {
-                    this.blocked = false
-                    this.blocked$.next(false)
-                }
-            })
-        } else {
-            this.xterm.write(data)
-        }
+        }))
+        this.writeTail = write.catch(() => undefined)
+        await write
     }
 }
 
@@ -82,7 +69,6 @@ export class XTermFrontend extends Frontend {
     private serializeAddon = new SerializeAddon()
     private ligaturesAddon?: LigaturesAddon
     private webGLAddon?: WebglAddon
-    private canvasAddon?: CanvasAddon
     private opened = false
     private resizeObserver?: any
     private flowControl: FlowControl
@@ -107,7 +93,14 @@ export class XTermFrontend extends Frontend {
         this.xterm = new Terminal({
             allowTransparency: true,
             allowProposedApi: true,
-            overviewRulerWidth: 8,
+            overviewRuler: { width: 8 },
+            // Reflow the active prompt/current output line when columns change.
+            // PTY resize is propagated immediately below, so the shell's own
+            // redraw follows the same dimensions instead of fighting xterm.
+            reflowCursorLine: true,
+            // Prevent ambiguous-width glyphs from painting over the following
+            // cell in xterm 6 renderers.
+            rescaleOverlappingGlyphs: true,
             windowsPty: process.platform === 'win32' ? {
                 backend: this.configService.store.terminal.useConPTY ? 'conpty' : 'winpty',
                 buildNumber: getWindows10Build(),
@@ -201,6 +194,21 @@ export class XTermFrontend extends Frontend {
             return keyboardEventHandler('keydown', event)
         })
 
+        this.xterm.attachCustomWheelEventHandler((event: WheelEvent) => {
+            if (this.xterm.buffer.active.type !== 'normal') {
+                return true
+            }
+            // xterm 6 converts wheel gestures to Up/Down when the active
+            // buffer has no scrollback. On a macOS trackpad that turns normal
+            // two-finger scrolling into shell history navigation. Never allow
+            // that conversion in the normal shell buffer; Option+wheel is
+            // handled explicitly by BaseTerminalTabComponent instead.
+            if (event.altKey || this.xterm.buffer.active.baseY === 0) {
+                return false
+            }
+            return true
+        })
+
         this.xtermCore._scrollToBottom = this.xtermCore.scrollToBottom.bind(this.xtermCore)
         this.xtermCore.scrollToBottom = () => null
 
@@ -219,7 +227,7 @@ export class XTermFrontend extends Frontend {
                     const savedViewportY = this.xterm.buffer.active.viewportY
 
                     this.fitAddon.fit()
-                    this.xtermCore.viewport._refresh()
+                    this.xtermCore._viewport?.queueSync()
 
                     if (savedPinned) {
                         this.xtermCore._scrollToBottom()
@@ -235,7 +243,8 @@ export class XTermFrontend extends Frontend {
                     // the next animation frame — leaving one blank frame that
                     // reads as flicker during a window drag. Force the repaint
                     // now (after scrolling settles) to close that gap.
-                    this.xtermCore._renderService?._renderRows(0, this.xterm.rows - 1)
+                    this.xterm.refresh(0, this.xterm.rows - 1)
+                    this.refreshCursor()
                 }
             } catch (e) {
                 // tends to throw when element wasn't shown yet
@@ -269,7 +278,10 @@ export class XTermFrontend extends Frontend {
             if (wait > 0) {
                 setTimeout(() => requestAnimationFrame(runResize), wait)
             } else {
-                requestAnimationFrame(runResize)
+                // The first resize after an idle period must reach the PTY in
+                // the same event turn. Delaying it by a frame leaves xterm and
+                // the shell at different column counts while a paste can start.
+                runResize()
             }
         }
 
@@ -314,14 +326,6 @@ export class XTermFrontend extends Frontend {
                 takeUntil(this.destroyed$),
             ).subscribe(() => {
                 this.webGLAddon?.clearTextureAtlas()
-            })
-        } else {
-            this.canvasAddon = new CanvasAddon()
-            this.xterm.loadAddon(this.canvasAddon)
-            this.platformService.displayMetricsChanged$.pipe(
-                takeUntil(this.destroyed$),
-            ).subscribe(() => {
-                this.canvasAddon?.clearTextureAtlas()
             })
         }
 
@@ -392,7 +396,9 @@ export class XTermFrontend extends Frontend {
 
         host.addEventListener('mousedown', event => this.mouseEvent.next(event))
         host.addEventListener('mouseup', event => this.mouseEvent.next(event))
-        host.addEventListener('mousewheel', event => this.mouseEvent.next(event as MouseEvent))
+        // Use the standard WheelEvent. The legacy `mousewheel` event is
+        // unreliable for high-resolution macOS trackpad gestures.
+        host.addEventListener('wheel', event => this.mouseEvent.next(event as unknown as MouseEvent))
         host.addEventListener('contextmenu', event => {
             event.preventDefault()
             event.stopPropagation()
@@ -411,7 +417,6 @@ export class XTermFrontend extends Frontend {
     destroy (): void {
         super.destroy()
         this.webGLAddon?.dispose()
-        this.canvasAddon?.dispose()
         this.xterm.dispose()
     }
 
@@ -426,12 +431,12 @@ export class XTermFrontend extends Frontend {
         }
         if (text.length < 1024 * 32 && this.configService.store.terminal.copyAsHTML) {
             this.platformService.setClipboard({
-                text: this.getSelection(),
+                text,
                 html: this.getSelectionAsHTML(),
             })
         } else {
             this.platformService.setClipboard({
-                text: this.getSelection(),
+                text,
             })
         }
     }
@@ -445,7 +450,10 @@ export class XTermFrontend extends Frontend {
     }
 
     focus (): void {
-        setTimeout(() => this.xterm.focus())
+        setTimeout(() => {
+            this.xterm.focus()
+            this.refreshCursor()
+        })
     }
 
     async write (data: string): Promise<void> {
@@ -477,9 +485,8 @@ export class XTermFrontend extends Frontend {
         // Disable mouse tracking modes (normal, button-event, any-event)
         // and SGR extended mouse mode to prevent stale mouse tracking
         // from leaking escape sequences as text after session reconnection
-        this.xterm.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l')
-        // Disable bracketed paste mode
-        this.xterm.write('\x1b[?2004l')
+        // Route mode changes through the same parser queue as session output.
+        void this.flowControl.write('\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l')
     }
 
     visualBell (): void {
@@ -526,6 +533,9 @@ export class XTermFrontend extends Frontend {
             background: getXtermBackgroundColor(this.configService, this.themes, scheme),
             cursor: scheme.cursor,
             cursorAccent: scheme.cursorAccent,
+            scrollbarSliderBackground: '#ffffff40',
+            scrollbarSliderHoverBackground: '#ffffff66',
+            scrollbarSliderActiveBackground: '#ffffff80',
         }
 
         for (let i = 0; i < COLOR_NAMES.length; i++) {
@@ -551,13 +561,8 @@ export class XTermFrontend extends Frontend {
         const config = this.configService.store
 
         setImmediate(() => {
-            if (this.xterm.cols && this.xterm.rows && this.xtermCore.charMeasure) {
-                if (this.xtermCore.charMeasure) {
-                    this.xtermCore.charMeasure.measure(this.xtermCore.options)
-                }
-                if (this.xtermCore.renderer) {
-                    this.xtermCore.renderer._updateDimensions()
-                }
+            if (this.xterm.cols && this.xterm.rows) {
+                this.xtermCore._charSizeService?.measure()
                 this.resizeHandler()
             }
         })
@@ -649,7 +654,7 @@ export class XTermFrontend extends Frontend {
     }
 
     restoreState (state: string): void {
-        this.xterm.write(state)
+        void this.flowControl.write(state)
     }
 
     supportsBracketedPaste (): boolean {
@@ -734,10 +739,24 @@ export class XTermFrontend extends Frontend {
         renderService?.clear()
         // handleResize() alone is a no-op when cols/rows are unchanged
         // resizeHandler() runs a real itAddon.fit() followed
-        // by an unconditional viewport._refresh(),
+        // by an unconditional viewport sync,
         // forcing a full repaint
         this.resizeHandler()
         renderService?.handleResize(this.xterm.cols, this.xterm.rows)
+        this.refreshCursor()
+    }
+
+    /** Repaint only the visible cursor row after renderer recovery or focus. */
+    private refreshCursor (): void {
+        if (!this.opened || !this.xterm.rows) {
+            return
+        }
+        const buffer = this.xterm.buffer.active
+        if (buffer.viewportY !== buffer.baseY) {
+            return
+        }
+        const cursorRow = Math.max(0, Math.min(buffer.cursorY, this.xterm.rows - 1))
+        this.xterm.refresh(cursorRow, cursorRow)
     }
 
     private getSelectionAsHTML (): string {

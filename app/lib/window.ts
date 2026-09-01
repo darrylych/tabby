@@ -509,7 +509,11 @@ export class Window {
         })
 
         this.on('updater:check-for-updates', () => {
-            autoUpdater.checkForUpdates()
+            // Local and fork builds may intentionally omit app-update.yml.
+            // electron-updater emits an error event in that case, but also
+            // rejects this promise; consume it after the event handler above
+            // has reported the updater as unavailable.
+            void autoUpdater.checkForUpdates().catch(() => undefined)
         })
 
         this.on('updater:quit-and-install', () => {

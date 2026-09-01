@@ -155,12 +155,13 @@ export class Session extends BaseSession {
         this.pty?.resize(columns, rows)
     }
 
-    write (data: Buffer): void {
+    async write (data: Buffer): Promise<void> {
         if (this.ptyClosed) {
-            this.destroy()
+            await this.destroy()
+            return
         }
         if (this.open) {
-            this.pty?.write(data)
+            await this.pty?.write(data)
         }
     }
 

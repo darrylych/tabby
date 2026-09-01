@@ -1,4 +1,4 @@
-import { Observable, Subject, first, auditTime, debounce, interval } from 'rxjs'
+import { Observable, Subject, first, debounce, distinctUntilChanged, interval } from 'rxjs'
 import { Spinner } from 'cli-spinner'
 import colors from 'ansi-colors'
 import { NgZone, OnInit, OnDestroy, Injector, ViewChild, HostBinding, Input, ElementRef, InjectFlags, Component } from '@angular/core'
@@ -14,6 +14,7 @@ import { TerminalDecorator } from './decorator'
 import { SearchPanelComponent } from '../components/searchPanel.component'
 import { MultifocusService } from '../services/multifocus.service'
 import { getTerminalBackgroundColor } from '../helpers'
+import { chunkPasteData, normalizePasteNewlines, trimSingleTrailingNewline } from '../paste'
 
 
 const INACTIVE_TAB_UNLOAD_DELAY = 1000 * 30
@@ -481,14 +482,20 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
     /**
      * Feeds input into the active session
      */
-    sendInput (data: string|Buffer): void {
+    sendInput (data: string|Buffer): Promise<void> {
         if (!(data instanceof Buffer)) {
             data = Buffer.from(data, 'utf-8')
         }
-        this.session?.feedFromTerminal(data)
-        if (this.config.store.terminal.scrollOnInput && !data.equals(OSC_FOCUS_IN) && !data.equals(OSC_FOCUS_OUT)) {
+        return this.sendInputBatch([data])
+    }
+
+    private sendInputBatch (data: readonly Buffer[], pace = false): Promise<void> {
+        const write = this.session?.feedFromTerminalBatch(data, pace) ?? Promise.resolve()
+        const containsUserInput = data.some(chunk => !chunk.equals(OSC_FOCUS_IN) && !chunk.equals(OSC_FOCUS_OUT))
+        if (this.config.store.terminal.scrollOnInput && containsUserInput) {
             this.frontend?.scrollToBottom()
         }
+        return write
     }
 
     /**
@@ -522,19 +529,15 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
 
     async paste (): Promise<void> {
         let data = this.platform.readClipboard()
-        if (this.hostApp.platform === Platform.Windows) {
-            data = data.replaceAll('\r\n', '\r')
-        } else {
-            data = data.replaceAll('\n', '\r')
-        }
+        data = normalizePasteNewlines(data)
 
         if (this.config.store.terminal.replaceNewlinesWithSpacesOnPaste) {
             data = data.replace(/[\r\n]+/g, ' ')
         }
 
-        if (this.config.store.terminal.trimWhitespaceOnPaste && data.indexOf('\n') === data.length - 1) {
+        if (this.config.store.terminal.trimWhitespaceOnPaste) {
             // Ends with a newline and has no other line breaks
-            data = data.substring(0, data.length - 1)
+            data = trimSingleTrailingNewline(data)
         }
 
         if (!this.alternateScreenActive) {
@@ -569,7 +572,7 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
         if (this.config.store.terminal.bracketedPaste && this.frontend?.supportsBracketedPaste()) {
             data = `\x1b[200~${data}\x1b[201~`
         }
-        this.sendInput(data)
+        await this.sendInputBatch(chunkPasteData(data), true)
     }
 
     /**
@@ -722,18 +725,14 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
                     return
                 }
             }
-            if (event.type === 'mousewheel') {
-                let wheelDeltaY = 0
+            if (event.type === 'wheel') {
+                const wheelDeltaY = (event as unknown as WheelEvent).deltaY
 
-                if ('wheelDeltaY' in event) {
-                    wheelDeltaY = (event as unknown as WheelEvent)['wheelDeltaY']
-                } else {
-                    wheelDeltaY = (event as unknown as WheelEvent).deltaY
-                }
-
-                if (event.altKey) {
+                // Option-scroll is explicit command-line-editor behavior;
+                // normal macOS trackpad scrolling must stay viewport-only.
+                if (event.altKey && Number.isFinite(wheelDeltaY) && wheelDeltaY !== 0) {
                     event.preventDefault()
-                    const delta = Math.round(wheelDeltaY / 50)
+                    const delta = Math.sign(wheelDeltaY) * Math.max(1, Math.round(Math.abs(wheelDeltaY) / 50))
                     this.sendInput((delta > 0 ? '\u001bOA' : '\u001bOB').repeat(Math.abs(delta)))
                 }
             }
@@ -743,7 +742,9 @@ export class BaseTerminalTabComponent<P extends BaseTerminalProfile> extends Bas
             this.sendInput(data)
         })
 
-        this.termContainerSubscriptions.subscribe(this.frontend.resize$.pipe(auditTime(100)), ({ columns, rows }) => {
+        this.termContainerSubscriptions.subscribe(this.frontend.resize$.pipe(
+            distinctUntilChanged((a, b) => a.columns === b.columns && a.rows === b.rows),
+        ), ({ columns, rows }) => {
             this.logger.debug(`Resizing to ${columns}x${rows}`)
             this.size = { columns, rows }
             this.zone.run(() => {

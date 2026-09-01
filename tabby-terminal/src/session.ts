@@ -20,6 +20,7 @@ export abstract class BaseSession {
     protected reportedCWD?: string
     private initialDataBuffer = Buffer.from('')
     private initialDataBufferReleased = false
+    private inputWriteTail: Promise<void> = Promise.resolve()
 
     get output$ (): Observable<string> { return this.output }
     get binaryOutput$ (): Observable<Buffer> { return this.binaryOutput }
@@ -41,11 +42,37 @@ export abstract class BaseSession {
             }
         })
 
-        this.middleware.outputToSession$.subscribe(data => this.write(data))
+        this.middleware.outputToSession$.subscribe(data => {
+            // Keep transport writes ordered and retain the transport's own
+            // completion promise (russh provides real channel backpressure).
+            // A failed write is logged and absorbed so later keyboard input can
+            // still be delivered after a transient transport error.
+            this.inputWriteTail = this.inputWriteTail
+                .then(() => this.write(data))
+                .catch(error => this.logger.error(`Could not write terminal input: ${String(error)}`))
+        })
     }
 
-    feedFromTerminal (data: Buffer): void {
+    feedFromTerminal (data: Buffer): Promise<void> {
         this.middleware.feedFromTerminal(data)
+        return this.inputWriteTail
+    }
+
+    /**
+     * Reserve and send a complete input batch in order. All chunks are queued
+     * synchronously, so keyboard events cannot become interleaved with a paste.
+     */
+    feedFromTerminalBatch (chunks: readonly Buffer[], pace = false): Promise<void> {
+        chunks.forEach((chunk, index) => {
+            this.middleware.feedFromTerminal(chunk)
+            if (pace && index < chunks.length - 1) {
+                // Local PTYs do not expose a drain callback. Yielding between
+                // chunks lets Electron's IPC/main-process PTY queue consume the
+                // previous chunk instead of receiving one clipboard-sized burst.
+                this.inputWriteTail = this.inputWriteTail.then(() => new Promise<void>(resolve => setTimeout(resolve, 0)))
+            }
+        })
+        return this.inputWriteTail
     }
 
     protected emitOutput (data: Buffer): void {
@@ -86,7 +113,7 @@ export abstract class BaseSession {
 
     abstract start (options: unknown): Promise<void>
     abstract resize (columns: number, rows: number): void
-    abstract write (data: Buffer): void
+    abstract write (data: Buffer): void|Promise<void>
     abstract kill (signal?: string): void
     abstract gracefullyKillProcess (): Promise<void>
     abstract supportsWorkingDirectory (): boolean

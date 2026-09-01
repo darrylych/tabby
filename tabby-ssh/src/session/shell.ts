@@ -79,9 +79,9 @@ export class SSHShellSession extends BaseSession {
         })
     }
 
-    write (data: Buffer): void {
+    async write (data: Buffer): Promise<void> {
         if (this.shell) {
-            this.shell.write(new Uint8Array(data))
+            await this.shell.write(new Uint8Array(data))
         }
     }
 
